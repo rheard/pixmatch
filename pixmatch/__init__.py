@@ -15,7 +15,7 @@ from multiprocessing import Pool
 from pathlib import Path
 from queue import Queue
 from threading import Event, RLock, Semaphore
-from typing import Callable, ClassVar, Iterable, Sequence
+from typing import Callable, ClassVar, Iterable, NamedTuple, Sequence
 from zipfile import BadZipFile, ZipFile
 
 import numpy as np
@@ -71,6 +71,22 @@ class ZipPath:
     def absolute(self):
         """Get the absolute version of this ZipPath"""
         return ZipPath(str(self.path_obj.expanduser().resolve()), self.subpath)
+
+
+class ImageInfo(NamedTuple):
+    """
+    Details of an image, noted while its file is open to be hashed.
+
+    Attributes:
+        width (int): In pixels, as it's displayed. 0 for an exact match, which doesn't open the file as an image.
+        height (int): Like width.
+        file_size (int): In bytes. For an image in a zip, this is its size once it's extracted.
+        modified (float): When the file (or the zip it's in) was last changed, as a timestamp.
+    """
+    width: int
+    height: int
+    file_size: int
+    modified: float
 
 
 def _is_under(folder: str | Path, target: str | Path) -> bool:
@@ -135,9 +151,9 @@ def _is_animation(im: Image.Image) -> bool:
         return False
 
 
-def calculate_hashes(f, *, exact_match=False, draft=False) -> tuple[int | str, set[int]]:
+def calculate_hashes(f, *, exact_match=False, draft=False) -> tuple[int | str, set[int], tuple[int, int]]:
     """
-    Calculate hashes for a given file.
+    Calculate hashes for a given file, and get the size of the image while it's open.
 
     Args:
         f (IO or str or Path): Either a file path to process, or a in-memory BytesIO object ready for reading.
@@ -147,9 +163,11 @@ def calculate_hashes(f, *, exact_match=False, draft=False) -> tuple[int | str, s
         draft (bool): Decode JPEGs at a reduced size? Much faster, but can change the hash by a couple bits.
 
     Returns:
-        tuple[int | str, set]: The first element is the primary hash,
+        tuple[int | str, set, tuple[int, int]]: The first element is the primary hash,
             the second element are any secondary hashes representing rotations, flips, etc...
             Perceptual hashes are 64-bit ints, and the SHA256 hash is a hex string (with no secondary hashes).
+            The third is the width and height of the image as it's displayed. They're 0 for an exact match, since that
+            doesn't open the file as an image.
     """
     if exact_match:
         hasher = hashlib.sha256()
@@ -157,9 +175,10 @@ def calculate_hashes(f, *, exact_match=False, draft=False) -> tuple[int | str, s
         with (open(f, "rb") if isinstance(f, (str, Path)) else f) as file:  # ruff: ignore[builtin-open]
             for block in iter(lambda: file.read(block_size), b""):
                 hasher.update(block)
-        return hasher.hexdigest(), set()
+        return hasher.hexdigest(), set(), (0, 0)
 
     with Image.open(f) as im:
+        size = im.size  # The draft mode below changes it
         animated = _is_animation(im)
         if draft:
             # JPEGs can be decoded at 1/2 to 1/8 of their size (and straight to grayscale), which is several times
@@ -181,15 +200,17 @@ def calculate_hashes(f, *, exact_match=False, draft=False) -> tuple[int | str, s
     # Hash the image the way it is displayed, not the way it is stored
     if orientation in phash.EXIF_ORIENTATIONS:
         px = phash.EXIF_ORIENTATIONS[orientation](px)
+        if orientation in phash.EXIF_SIDEWAYS:
+            size = size[::-1]
 
     if phash.is_flat(px):
-        return phash.FLAT_HASH, set()
+        return phash.FLAT_HASH, set(), size
 
     # All the rotations and mirrors are made from the one small resized array, which is far cheaper than
     #   transforming the full size image. For animations we'll look for mirrored versions but thats it
     variants = (px, np.fliplr(px)) if animated else tuple(phash.orientations(px))
     initial_hash, *extras = (phash.phash(variant) for variant in variants)
-    return initial_hash, set(extras)
+    return initial_hash, set(extras), size
 
 
 @contextmanager
@@ -244,6 +265,7 @@ def _process_image(
         *,
         exact_match: bool = False,
         draft: bool = False,
+        get_info: bool = False,
 ) -> tuple[Path, tuple] | tuple[Path, dict[str, tuple], slice, list[slice] | None]:
     """
     Get the hashes for a given path. Is multiprocessing compatible
@@ -258,14 +280,21 @@ def _process_image(
         zip_part (slice): Which of the zip's files to hash. Defaults to the first part.
         exact_match (bool): See calculate_hashes.
         draft (bool): See calculate_hashes.
+        get_info (bool): Get the ImageInfo of each image too? For files on a network drive that takes another trip to
+            the server, which made hashing them ~4% slower.
 
     Returns:
         tuple: The path and its hashes. For a zip, it's the path, a dict with the hashes of each image in the part,
             the part, and a list of the other parts that have to be hashed (None if this isn't the first part).
+            Hashes are the primary hash, the secondary ones (see calculate_hashes), and the image's ImageInfo (or None).
     """
     path = Path(path)
     if path.suffix.lower() != '.zip':
-        return path, calculate_hashes(path, exact_match=exact_match, draft=draft)
+        with path.open('rb') as file:
+            details = os.fstat(file.fileno()) if get_info else None
+            *hashes, dimensions = calculate_hashes(file, exact_match=exact_match, draft=draft)
+
+        return path, (*hashes, ImageInfo(*dimensions, details.st_size, details.st_mtime) if get_info else None)
 
     if not supported_extensions:
         supported_extensions = ImageMatcher.SUPPORTED_EXTS
@@ -273,6 +302,7 @@ def _process_image(
     results = {}
     other_parts = None
     with path.open('rb', buffering=ZIP_READ_SIZE) as zip_file, ZipFile(zip_file) as zf:
+        modified = os.fstat(zip_file.fileno()).st_mtime if get_info else None
         if zip_part is None:
             count = len(zf.filelist)
             size = max(ZIP_PART_FILES, math.ceil(count / ZIP_MAX_PARTS))
@@ -289,7 +319,9 @@ def _process_image(
 
             try:
                 with zf.open(f) as zipped_file:
-                    results[f.filename] = calculate_hashes(zipped_file, exact_match=exact_match, draft=draft)
+                    *hashes, dimensions = calculate_hashes(zipped_file, exact_match=exact_match, draft=draft)
+                    info = ImageInfo(*dimensions, f.file_size, modified) if get_info else None
+                    results[f.filename] = (*hashes, info)
             except BadZipFile as e:
                 logger.warning("Could not read %s in %s due to %s", f.filename, path, e)
             except UnidentifiedImageError:
@@ -461,11 +493,13 @@ class ImageMatcher:
         extensions (set): The extensions to process. Optional.
         group_filters (Iterable[GroupFilter]): Only the groups of duplicates that all of these keep are matches (are in
             `matches`), see set_group_filters. Defaults to none, so every group of duplicates is a match.
+        keep_infos (bool): Keep the ImageInfo of every loaded image, in `infos`? Defaults to False: matching doesn't
+            need them, and they take ~240 bytes per image, and some time (see _process_image).
     """
     SUPPORTED_EXTS: ClassVar = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".zip"}
 
     def __init__(self, strength: int = 5, processes: int | None = None, extensions: set | None = None,
-                 *, exact_match: bool = False, group_filters: Iterable[GroupFilter] = ()):
+                 *, exact_match: bool = False, group_filters: Iterable[GroupFilter] = (), keep_infos: bool = False):
         if not (0 <= strength <= 10):
             raise ValueError("Strength must be between 0 and 10!")
 
@@ -476,6 +510,7 @@ class ImageMatcher:
         self.exact_match = exact_match
         self.processes = processes
         self._group_filters = tuple(group_filters)  # See set_group_filters
+        self.keep_infos = keep_infos
 
         self.found_images = 0
         self.processed_images = 0
@@ -497,6 +532,7 @@ class ImageMatcher:
         self._zip_parts_left = {}  # Zips that have been read -> a list of their parts that are left to process
         self._hashes = defaultdict(ImageMatch)  # Hash -> Paths
         self._reverse_hashes = {}  # Path -> Hash
+        self.infos = {}  # Path -> ImageInfo, if keep_infos is set
 
         # Finds the hashes of _hashes that are close to an image's hashes. Not needed if they must be identical
         self._index = HammingIndex(self.radius) if self.radius and not exact_match else None
@@ -638,6 +674,7 @@ class ImageMatcher:
         logger.info('Removing %s from %s', path, self.__class__.__name__)
         with self.paused():
             hash_ = self._reverse_hashes.pop(path)
+            self.infos.pop(path, None)
             group = self._hashes[hash_]
             group.matches.remove(path)
             if group.match_i is not None:
@@ -679,6 +716,8 @@ class ImageMatcher:
 
             hash_ = self._reverse_hashes.pop(old_path)
             self._reverse_hashes[new_path] = hash_
+            if old_path in self.infos:
+                self.infos[new_path] = self.infos.pop(old_path)
 
             # Replace it in place, so the file keeps its position (column) in its group
             matches = self._hashes[hash_].matches
@@ -895,7 +934,7 @@ class ImageMatcher:
             # This image was removed AFTER it was queue'd! So just leave...
             return False
 
-        initial_hash, extra_hashes = hashes
+        initial_hash, extra_hashes, info = hashes
         extra_hashes.add(initial_hash)
         if not isinstance(path, ZipPath):
             # From this point on, EVERYTHING should be a ZipPath
@@ -904,6 +943,9 @@ class ImageMatcher:
 
         if path in self._reverse_hashes:
             return False
+
+        if info is not None:
+            self.infos[path] = info
 
         hash_ = self._find_group(extra_hashes)
         if hash_ is None:
@@ -1014,6 +1056,7 @@ class ImageMatcher:
                     'zip_part': zip_part,
                     'exact_match': self.exact_match,
                     'draft': self.radius >= DRAFT_RADIUS,
+                    'get_info': self.keep_infos,
                 },
                 callback=self._on_task_done,
                 error_callback=self._on_task_error,

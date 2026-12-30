@@ -26,6 +26,7 @@ EXIF_ORIENTATIONS = {
     7: lambda px: np.rot90(px, 2).T,  # TRANSVERSE
     8: lambda px: np.rot90(px, 1),  # ROTATE_90
 }
+EXIF_SIDEWAYS = {5, 6, 7, 8}  # The orientations of images that are stored on their side
 
 
 @lru_cache
