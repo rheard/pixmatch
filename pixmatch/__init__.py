@@ -97,7 +97,8 @@ def _is_under(folder: str | Path, target: str | Path) -> bool:
 
 
 # The most bits two images' hashes can differ by to match, for each strength from 0 (loose) to 10 (strict).
-#   Every hash has exactly 32 of its 64 bits set, so two hashes always differ by an even number of bits.
+#   Every hash has exactly 32 of its 64 bits set (other than a single color's, see phash.solid_hash), so two hashes
+#   always differ by an even number of bits.
 #   From testing: re-saves, resizes, format changes, rotations and small brightness or color changes land within
 #   2-4 bits, and trimming 1% off each side within 6. Unrelated images were more than 6 apart (and usually 20+).
 #   Past 8 bits, HammingIndex gets much slower (~16ms per image with a million or more images loaded).
@@ -187,15 +188,15 @@ def calculate_hashes(f, *, exact_match=False, draft=False) -> tuple[int | str, s
         orientation = im.getexif().get(phash.EXIF_ORIENTATION_TAG, 1)
         px = phash.grayscale_pixels(im, phash.HASH_IMG_SIZE)
         if animated:
-            # Some animations start with a blank frame (nothing, or only a single color). Its hash would be noise
-            #   that happens to be shared by other blank frames, so use the first frame that has something in it.
-            while phash.is_flat(px):
+            # Some animations start with a blank frame (nothing, or only a single color), or fade in from one.
+            #   So use the first frame that isn't faint, or the least faint one if they all are.
+            while phash.is_faint(px):
                 try:
                     im.seek(im.tell() + 1)
                 except EOFError:  # ruff: ignore[try-except-in-loop]
                     break
                 else:
-                    px = phash.grayscale_pixels(im, phash.HASH_IMG_SIZE)
+                    px = max(px, phash.grayscale_pixels(im, phash.HASH_IMG_SIZE), key=np.std)
 
     # Hash the image the way it is displayed, not the way it is stored
     if orientation in phash.EXIF_ORIENTATIONS:
@@ -203,8 +204,8 @@ def calculate_hashes(f, *, exact_match=False, draft=False) -> tuple[int | str, s
         if orientation in phash.EXIF_SIDEWAYS:
             size = size[::-1]
 
-    if phash.is_flat(px):
-        return phash.FLAT_HASH, set(), size
+    if px.std() < phash.SOLID_STD:
+        return phash.solid_hash(px), set(), size  # Every rotation of a single color is the same
 
     # All the rotations and mirrors are made from the one small resized array, which is far cheaper than
     #   transforming the full size image. For animations we'll look for mirrored versions but thats it

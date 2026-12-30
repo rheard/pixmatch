@@ -7,12 +7,13 @@ from PIL import Image
 HASH_SIZE = 8  # Hashes are HASH_SIZE x HASH_SIZE = 64 bits
 HASH_IMG_SIZE = HASH_SIZE * 4  # Images are shrunk to this many pixels square to be hashed
 
-# A frame whose pixels vary less than this (on a 0-255 scale, after resizing) is blank, like a GIF's empty first frame.
-#   A blank frame has no detail for the hash to describe, so its hash bits would just be floating point noise.
-FLAT_STD = 2.0
+# An image whose pixels vary less than this (on a 0-255 scale, after resizing) is faint: it's blank or close to it, like
+#   a photo of a dark room, or the first frame of a GIF that fades in. See grayscale_pixels
+FAINT_STD = 2.0
 
-# Every rotation of a blank image is the same blank image, and its only meaningful bit is the first (DC) one
-FLAT_HASH = 1 << (HASH_SIZE * HASH_SIZE - 1)
+# An image that varies less than this is a single color, as far as can be told: saving an image rounds it to whole
+#   levels, which can change it by as much. It has no detail for phash to describe, only noise. See solid_hash
+SOLID_STD = 0.5
 
 EXIF_ORIENTATION_TAG = 0x0112
 
@@ -48,12 +49,20 @@ def grayscale_pixels(im: Image.Image, img_size: int) -> np.ndarray:
         # Pillow clips 16-bit values to 0-255 when converting to grayscale, which turns nearly everything white
         im = Image.fromarray((np.asarray(im) >> 8).astype(np.uint8))
 
-    return np.asarray(im.convert("L").resize((img_size, img_size), Image.Resampling.LANCZOS), dtype=np.float64)
+    im = im.convert("L")
+    px = np.asarray(im.resize((img_size, img_size), Image.Resampling.LANCZOS), dtype=np.float64)
+    if is_faint(px):
+        # That rounded the pixels to whole levels of brightness, which loses most of what there is in a faint image.
+        #   Each one is the average of many, so fractions of a level do mean something. This takes ~8x as long for a
+        #   large image, so it's only for the ones that need it
+        px = np.asarray(im.convert("F").resize((img_size, img_size), Image.Resampling.LANCZOS), dtype=np.float64)
+
+    return px
 
 
-def is_flat(px: np.ndarray) -> bool:
-    """Is this grayscale array blank (nothing, or only a single color)?"""
-    return px.std() < FLAT_STD
+def is_faint(px: np.ndarray) -> bool:
+    """Is there little to see in this grayscale array, or nothing at all?"""
+    return px.std() < FAINT_STD
 
 
 def orientations(px: np.ndarray):
@@ -78,3 +87,14 @@ def phash(px: np.ndarray) -> int:
     dct = basis @ px @ basis.T
     bits = (dct > np.median(dct)).ravel()
     return int.from_bytes(np.packbits(bits).tobytes(), "big")
+
+
+def solid_hash(px: np.ndarray) -> int:
+    """
+    The hash to use instead of phash for an array of a single color, which only goes by how bright it is.
+
+    Returns:
+        int: A bit for every 16 levels of brightness, so the closer two colors are, the fewer bits they differ by.
+            That's at most 16 bits, while phash sets 32 of them. So a single color never matches anything else.
+    """
+    return (1 << round(px.mean() / 16)) - 1
