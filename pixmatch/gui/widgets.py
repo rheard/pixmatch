@@ -909,6 +909,16 @@ class ThumbnailTile(QtWidgets.QFrame):
             _overlay_icon.setFixedSize(thumb_size, thumb_size)  # small badge; adjust later if you want
             _overlay_icon.setPixmap(get_overlay_icon(thumb_size / 1.5, thumb_size / 1.5))
 
+        self.context_menu = None  # See _make_context_menu
+        self._apply_state_style()
+
+    def _make_context_menu(self):
+        """
+        Make the menu that a right click opens.
+
+        This waits for the first right click, since most tiles never get one. Making a menu for every tile, and deleting
+            them all again, was most of the work of showing a page: 3.9s of the 4.4s for a group of 1000 images.
+        """
         # Files in zips are read-only, so they can't be deleted or moved, and the zip entries are only for them
         in_zip = self._path.is_zip
         self.context_menu = QtWidgets.QMenu(self)
@@ -931,8 +941,6 @@ class ThumbnailTile(QtWidgets.QFrame):
         self._add_action_entry("Un-select column", "unmark_column")
         self._add_action_entry("Un-select folder", "unmark_folder")
         self._add_action_entry("Un-select zip", "unmark_zip", enabled=in_zip)
-
-        self._apply_state_style()
 
     def _add_state_entry(self, text: str, state: SelectionValue, *, enabled: bool = True):
         """Add a context menu entry that sets this tile's state"""
@@ -1030,6 +1038,9 @@ class ThumbnailTile(QtWidgets.QFrame):
 
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent):
         """Handle opening the context menu"""
+        if self.context_menu is None:
+            self._make_context_menu()
+
         self.context_menu.exec(event.globalPos())
         event.accept()
 
@@ -1049,7 +1060,7 @@ class DuplicateGroupRow(QtWidgets.QWidget):
 
     def __init__(self, images: Sequence[ZipPath], thumb_size: int = 32, parent=None, *, thumbnails: ThumbnailLoader):
         super().__init__(parent)
-        self._tiles: list[ThumbnailTile] = []
+        self._tiles: dict[ZipPath, ThumbnailTile] = {}  # In the order they're shown
         self._thumb_size = thumb_size
         self._thumbnails = thumbnails
         self._thumbnails.thumbnailLoaded.connect(self._on_thumbnail_loaded)
@@ -1068,7 +1079,7 @@ class DuplicateGroupRow(QtWidgets.QWidget):
 
     def tiles(self) -> list[ThumbnailTile]:
         """Fetch all the tiles (in a copy)"""
-        return list(self._tiles)
+        return list(self._tiles.values())
 
     def add_tile(self, path: ZipPath):
         """Add a new tile to this duplicate group"""
@@ -1078,17 +1089,14 @@ class DuplicateGroupRow(QtWidgets.QWidget):
         tile.stateChanged.connect(self.tileStateChanged)
         tile.hovered.connect(self.tileHovered)
         tile.menuAction.connect(self.tileMenuAction)
-        self._tiles.append(tile)
+        self._tiles[path] = tile
         self.layout.insertWidget(len(self._tiles) - 1, tile)
 
     def _on_thumbnail_loaded(self, path: ZipPath, thumb_size: int, pixmap: QtGui.QPixmap):
-        """A thumbnail finished loading, so show it on this group's tiles for that image"""
-        if thumb_size != self._thumb_size:
-            return
-
-        for tile in self._tiles:
-            if tile.path == path:
-                tile.set_pixmap(pixmap)
+        """A thumbnail finished loading, so show it if it's for an image in this group"""
+        tile = self._tiles.get(path)
+        if tile is not None and thumb_size == self._thumb_size:
+            tile.set_pixmap(pixmap)
 
 
 class ClickableLabel(QtWidgets.QLabel):

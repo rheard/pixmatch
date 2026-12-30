@@ -945,7 +945,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         self.mark_paths(
-            (row._tiles[column_i].path for row in self.duplicate_group_list._rows if column_i < len(row)),
+            (row.tiles()[column_i].path for row in self.duplicate_group_list._rows if column_i < len(row)),
             selection,
         )
 
