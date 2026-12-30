@@ -1347,7 +1347,8 @@ class MainWindow(QtWidgets.QMainWindow):
                             self.processor.ignore(file)
                             file_count_ignored += 1
                         else:  # SelectionState.MOVE
-                            destination = self.move_file(file.path_obj, Path(set_state.args[0]))
+                            # Resolved, like the paths of the scan are
+                            destination = self.move_file(file.path_obj, Path(set_state.args[0])).resolve()
                             # The file isn't at its old path anymore, and a file it replaced may have a preview kept
                             self.image_view_area.forget(file)
                             self.image_view_area.forget(ZipPath(str(destination)))
@@ -1355,7 +1356,8 @@ class MainWindow(QtWidgets.QMainWindow):
                             # If this replaced a file that was marked too, that marking doesn't apply to this file
                             processed_files.add(ZipPath(str(destination)))
 
-                            if any(_is_under(f, destination) for f in self.file_paths_selected()):
+                            if any(_is_under(Path(f).expanduser().resolve(), destination)
+                                   for f in self.file_paths_selected()):
                                 self.processor.rename(file, ZipPath(str(destination)))
                             else:
                                 # This file is no longer in a selected folder! So remove it from the matching

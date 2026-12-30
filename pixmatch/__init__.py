@@ -72,14 +72,11 @@ class ZipPath:
         return ZipPath(str(self.path_obj.expanduser().resolve()), self.subpath)
 
 
-def _is_under(folder_abs: str, target: str | Path) -> bool:
-    """Is target (a file or folder) inside the folder folder_abs, or that folder itself? Links in both are followed"""
-    try:
-        Path(target).expanduser().resolve().relative_to(Path(folder_abs).expanduser().resolve())
-    except ValueError:
-        return False
-
-    return True
+def _is_under(folder: str | Path, target: str | Path) -> bool:
+    """Is target (a file or folder) inside folder, or that folder itself? Both must be resolved paths"""
+    # So they only have to be compared as text. Resolving them here meant going to the disk for each one (~1ms)
+    folder, target = os.path.normcase(folder), os.path.normcase(target)
+    return target == folder or target.startswith(folder.rstrip(os.sep) + os.sep)
 
 
 # The most bits two images' hashes can differ by to match, for each strength from 0 (loose) to 10 (strict).
@@ -519,11 +516,9 @@ class ImageMatcher:
             for p in to_remove_zips:
                 self._processed_zips.pop(p)
 
-            # If the folder is added back during this scan, it has to be walked again. These are compared as text:
-            #   both come from resolved paths (see run), and resolving every walked folder again would take a while.
+            # If the folder is added back during this scan, it has to be walked again.
             #   The walk adds to the set meanwhile, so it's copied to be read through
-            inside = folder if folder.endswith(os.sep) else folder + os.sep
-            self._walked -= {walked for walked in tuple(self._walked) if walked == folder or walked.startswith(inside)}
+            self._walked -= {walked for walked in tuple(self._walked) if _is_under(folder, walked)}
 
     def _is_removed(self, path: str | Path) -> bool:
         """Is this file or folder in a folder that was removed from processing (see remove_path)?"""
