@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 
+from collections import Counter
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Iterable
@@ -25,7 +26,7 @@ from pixmatch.gui.widgets import (
     SelectionValues,
     _prompt_move_clear,
 )
-from pixmatch.utils import human_bytes
+from pixmatch.utils import file_id, human_bytes, look_up
 
 # Allow damaged images. This Pillow setting applies to the whole process, so the app sets it rather than pixmatch
 #   setting it for anything that imports it. ImageMatcher passes it on to the processes that hash images.
@@ -1207,6 +1208,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.count_label = QtWidgets.QLabel("No groups loaded")
         sb.addPermanentWidget(self.count_label)
 
+    def safe_to_delete(self, marked: set[ZipPath]) -> set[ZipPath]:
+        """
+        Find which of the files marked for delete can be deleted without losing the last copy of their image.
+
+        An unmarked copy isn't always one that will be left. It may have been deleted or moved outside of the app since
+            the scan. Or it can be the same file, if the scan reached it by two paths: through a link to its folder, or
+            because the folder was listed twice by different names (like a drive letter, and the network path it's for).
+        If every image in a group is marked, they're all meant to go, so they're all safe.
+
+        Returns:
+            set[ZipPath]: The files that are safe to delete. Files that couldn't be looked up aren't in it.
+        """
+        hashes = {self.processor._reverse_hashes[file] for file in marked if file in self.processor._reverse_hashes}
+        groups = [self.processor._hashes[hash_].matches for hash_ in hashes]
+        safe = {image for group in groups if marked.issuperset(group) for image in group}
+
+        groups = [group for group in groups if not marked.issuperset(group)]
+        found = look_up(image for group in groups for image in group)
+        for group in groups:
+            deleting = [image for image in group if image in marked and image in found]
+            ids = Counter(file_id(found[image]) for image in deleting)
+            # An unmarked copy will be left if it's a different file. It will be too if it's the same file, but the file
+            #   has more hard links than are being deleted
+            if any(ids[file_id(found[image])] < max(found[image].st_nlink, 1)
+                   for image in group if image not in marked and image in found):
+                safe.update(deleting)
+
+        return safe
+
     def delete_file(self, path: Path) -> int:
         """
         Delete a file, or send it to the recycle bin if that option is set.
@@ -1265,11 +1295,13 @@ class MainWindow(QtWidgets.QMainWindow):
         file_count_moved = 0
         processed_files = set()
         failed_files = []
+        kept_files = []
         skipped_files = []
 
         try:
             # One paused() block for every file, so the processor renumbers its groups once, not once per file
             with self.processor.paused():
+                safe = self.safe_to_delete({k for k, v in to_process.items() if v.state == SelectionState.DELETE})
                 for file, set_state in to_process.items():
                     if file in processed_files:
                         continue
@@ -1297,6 +1329,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
                     try:
                         if set_state.state == SelectionState.DELETE:
+                            if file not in safe and file.path_obj.exists():
+                                # Leave it marked, so it can be found and checked
+                                logger.warning("Kept %s: its unmarked copies are missing, or are the same file", file)
+                                kept_files.append(file)
+                                continue
+
                             try:
                                 file_size_deleted += self.delete_file(file.path_obj)
                                 file_count_deleted += 1
@@ -1360,6 +1398,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if failed_files:
             popup_text += f"Failed to process {len(failed_files)} files (see the log), they are still marked.\n"
+
+        if kept_files:
+            popup_text += f"Kept {len(kept_files)} files with no other copy (see the log), they are still marked.\n"
 
         if skipped_files:
             popup_text += f"Skipped {len(skipped_files)} files which are no longer part of the scan.\n"
