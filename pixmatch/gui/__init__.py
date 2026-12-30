@@ -327,13 +327,13 @@ class MainWindow(QtWidgets.QMainWindow):
         tool_box.setMaximumHeight(60)
 
         process_all_btn = QtWidgets.QPushButton("Process all")
-        process_all_btn.pressed.connect(self.on_all_actions)
+        process_all_btn.clicked.connect(self.on_all_actions)
         move_btn = QtWidgets.QPushButton("Move")
-        move_btn.pressed.connect(self.on_move)
+        move_btn.clicked.connect(self.on_move)
         delete_btn = QtWidgets.QPushButton("Delete")
-        delete_btn.pressed.connect(self.on_delete)
+        delete_btn.clicked.connect(self.on_delete)
         save_ignored_btn = QtWidgets.QPushButton("Save ignored")
-        save_ignored_btn.pressed.connect(self.on_ignore)
+        save_ignored_btn.clicked.connect(self.on_ignore)
 
         actions = QtWidgets.QVBoxLayout()
         actions.addWidget(process_all_btn)
