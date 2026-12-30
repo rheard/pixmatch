@@ -15,6 +15,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from send2trash import send2trash
 
 from pixmatch import Finished, ImageMatcher, NewGroup, NewMatch, ZipPath, _is_under, has_image_outside_zips
+from pixmatch.gui.scripts import SCRIPTS_FOLDER, run_script
 from pixmatch.gui.utils import MAX_SIZE_POLICY, NO_MARGIN
 from pixmatch.gui.widgets import (
     STATE_ORDER,
@@ -136,12 +137,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._threadpool = QtCore.QThreadPool()
 
         self.recycle = True
+        self.script_menu = None  # See enable_scripts
 
         # UI build
         self.build_menubar()
         self.build_central()
         self.build_statusbar()
         self.build_extra()
+        if SCRIPTS_FOLDER.is_dir():
+            self.enable_scripts()
 
         for start_path in start_paths or []:
             self.selected_file_path_display.addItem(str(start_path))
@@ -256,11 +260,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # endregion
 
         # region Tools menu
-        autoselect = QtGui.QAction("Auto-select", self)
-        autoselect.setEnabled(False)  # TODO:
+        self.autoselect_action = QtGui.QAction("Auto-select", self)
+        self.autoselect_action.setEnabled(False)  # TODO: Only for users with scripts for now, see enable_scripts
 
         tool_menu = menu.addMenu("&Tools")
-        tool_menu.addAction(autoselect)
+        tool_menu.addAction(self.autoselect_action)
         # endregion
 
         # region Actions menu
@@ -318,11 +322,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # region General controls area (top-right)
         # region Control buttons
-        autoselect_btn = QtWidgets.QPushButton("Auto-select")
-        autoselect_btn.setEnabled(False)  # TODO:
+        self.autoselect_btn = QtWidgets.QPushButton("Auto-select")
+        self.autoselect_btn.setEnabled(False)  # TODO: Like autoselect_action
 
         tools = QtWidgets.QVBoxLayout()
-        tools.addWidget(autoselect_btn)
+        tools.addWidget(self.autoselect_btn)
 
         tool_box = QtWidgets.QGroupBox("Tools")
         tool_box.setLayout(tools)
@@ -614,6 +618,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 strength=self.precision_slider.value(),
                 exact_match=self.hash_match_chkbx.isChecked(),
                 group_filters=self.group_filters(),
+                keep_infos=self.script_menu is not None,  # Scripts go by them
             )
 
         elif self.processor.is_paused() and not self.processor.is_finished():
@@ -837,6 +842,68 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.current_page != last_page:
             self.current_page = last_page
             self.update_group_list()
+
+    # region Scripts
+    def enable_scripts(self):
+        """Turn on Auto-select, with a menu of the user's scripts. See pixmatch.gui.scripts"""
+        self.script_menu = QtWidgets.QMenu(self)
+        self.script_menu.aboutToShow.connect(self.list_scripts)  # So it always has the scripts that are there now
+        for autoselect in (self.autoselect_action, self.autoselect_btn):
+            autoselect.setMenu(self.script_menu)
+            autoselect.setEnabled(True)
+
+    def list_scripts(self):
+        """Fill the Auto-select menu"""
+        self.script_menu.clear()
+        for file in sorted(SCRIPTS_FOLDER.glob("*.py")):
+            entry = self.script_menu.addAction(file.stem.replace("&", "&&"))  # One "&" would underline a letter
+            entry.setEnabled(self.processor is not None)
+            entry.triggered.connect(lambda _=False, file=file: self.on_script(file))
+
+        self.script_menu.addSeparator()
+        folder = QtCore.QUrl.fromLocalFile(str(SCRIPTS_FOLDER))
+        self.script_menu.addAction("Open scripts folder").triggered.connect(
+            lambda _=False: QtGui.QDesktopServices.openUrl(folder),
+        )
+        self.script_menu.addAction("Un-select everything").triggered.connect(
+            lambda _=False: self.mark_paths(list(self.file_states), SelectionValues.KEEP),
+        )
+
+    def on_script(self, file: Path):
+        """A script has been chosen, so run it on the groups found so far, mark what it says, and show what it did"""
+        with self.processor.paused():
+            groups = [group.matches for group in self.processor.matches]
+            result = run_script(file, groups, self.processor.infos, self.file_states)
+            for path, state in result.marks.items():
+                self.set_file_state(path, state)
+
+            self.update_selection_states()
+            to_delete = [path for path, state in result.marks.items() if state == SelectionValues.DELETE]
+            size = human_bytes(sum(self.processor.infos[path].file_size for path in to_delete))
+
+        if result.error:
+            popup_text = f"{file.stem} stopped, so it didn't mark anything.\n\n{result.error}"
+        else:
+            popup_text = f"{file.stem} marked {len(to_delete)} images to delete ({size})"
+            if len(result.marks) > len(to_delete):
+                popup_text += f" and {len(result.marks) - len(to_delete)} others"
+
+            popup_text += f", in {result.groups_marked} of {len(groups)} groups.\n"
+            if result.groups_spared:
+                popup_text += f"Left {result.groups_spared} groups alone, since every copy in them would be deleted.\n"
+
+            if not self.processor.is_finished():
+                popup_text += "The scan isn't finished, so more images can still be added to these groups.\n"
+
+            popup_text += "\nNothing is deleted until you press Delete."
+
+        dlg = QtWidgets.QMessageBox(self)
+        dlg.setWindowTitle("Auto-select")
+        dlg.setTextFormat(QtCore.Qt.TextFormat.PlainText)  # An error can have something in it that looks like HTML
+        dlg.setText(popup_text)
+        dlg.setDetailedText(result.output)
+        dlg.exec()
+    # endregion
 
     # region "mark" methods
     #   These mark the currently open file in the view area to something, typically used by the status bar items
