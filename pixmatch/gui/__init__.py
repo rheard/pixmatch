@@ -8,7 +8,7 @@ import shutil
 from collections import Counter
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from PIL import ImageFile
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -33,6 +33,8 @@ from pixmatch.utils import file_id, human_bytes, look_up
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 ICON_PATH = Path(__file__).resolve().parent / 'pixmatch.ico'
+
+RECYCLE_BATCH = 100  # The most files that are sent to the recycle bin together, see MainWindow.recycle_files
 
 # The options that hide groups, as they're named in the Options menu, and the group filter each one turns on
 #   (see ImageMatcher.set_group_filters)
@@ -1254,6 +1256,36 @@ class MainWindow(QtWidgets.QMainWindow):
 
         return file_size
 
+    def recycle_files(self, files: Sequence[ZipPath]) -> dict[ZipPath, int]:
+        """
+        Send files to the recycle bin together. On Windows this takes a third of the time of sending them one by one.
+
+        If one of them can't be recycled (like a file that's open in another program), the files after it aren't either.
+            So any file that this doesn't return should be tried again on its own, with delete_file.
+
+        Returns:
+            dict[ZipPath, int]: The files that were recycled, and their sizes.
+        """
+        found = look_up(files)
+        files = list(found)  # Without the ones that are gone already, since even one keeps the rest from being recycled
+        recycled = {}
+        for start in range(0, len(files), RECYCLE_BATCH):
+            batch = files[start:start + RECYCLE_BATCH]
+            for file in batch:
+                logger.info("Moving to recycle: %s", file)
+
+            try:
+                send2trash([file.path for file in batch])
+            except OSError as e:
+                logger.info("Not all of those files could be recycled together: %s", e)
+                # It stopped at one of them, so only the files before that one are gone. If a network drive drops out,
+                #   its files seem gone too, but then so do their folders
+                batch = [file for file in batch if not file.path_obj.exists() and file.path_obj.parent.exists()]
+
+            recycled.update((file, found[file].st_size) for file in batch)
+
+        return recycled
+
     def move_file(self, source: Path, destination: Path) -> Path:
         """
         Move a file, replacing any file already at the destination.
@@ -1288,6 +1320,7 @@ class MainWindow(QtWidgets.QMainWindow):
         states = set(states or {SelectionState.DELETE, SelectionState.IGNORE, SelectionState.MOVE})
         states.add(SelectionState.KEEP)
         to_process = {k: v for k, v in self.file_states.items() if v.state in states}
+        to_delete = [k for k, v in to_process.items() if v.state == SelectionState.DELETE and not k.is_zip]
 
         file_size_deleted = 0
         file_count_deleted = 0
@@ -1301,8 +1334,10 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             # One paused() block for every file, so the processor renumbers its groups once, not once per file
             with self.processor.paused():
-                safe = self.safe_to_delete({k for k, v in to_process.items() if v.state == SelectionState.DELETE})
-                for file, set_state in to_process.items():
+                safe = self.safe_to_delete(set(to_delete))
+                recycled = self.recycle_files([file for file in to_delete if file in safe]) if self.recycle else {}
+                # Files are deleted before any are moved, since a file can be moved to where a deleted one was
+                for file, set_state in sorted(to_process.items(), key=lambda x: x[1].state != SelectionState.DELETE):
                     if file in processed_files:
                         continue
 
@@ -1336,7 +1371,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                 continue
 
                             try:
-                                file_size_deleted += self.delete_file(file.path_obj)
+                                size = recycled[file] if file in recycled else self.delete_file(file.path_obj)
+                                file_size_deleted += size
                                 file_count_deleted += 1
                             except FileNotFoundError:
                                 logger.info("File already deleted: %s", file)
