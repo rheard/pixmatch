@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import re
 import time
 
 from bisect import bisect_left, insort
@@ -97,6 +98,10 @@ DRAFT_RADIUS = 4
 #   handing each one over as soon as it was found took ~2.8KB per file until it was hashed (~2.7GB for a million).
 #   The files waiting their turn are kept as just their paths instead, which took ~250 bytes per file
 TASKS_PER_PROCESS = 8
+
+# Folders in the scanned folders that are skipped: recycle bins (on Windows, Synology and QNAP NASes, macOS and Linux),
+#   whose files have been deleted already, and the folders where those NASes keep a thumbnail of every photo
+SKIPPED_FOLDERS = re.compile(r"\$recycle\.bin|#recycle|@recycle|\.trash(es|-\d+)?|@eadir|\.@__thumb", re.IGNORECASE)
 
 # The environment variable for how many threads OpenBLAS uses, the math library in numpy's builds for Windows and Linux.
 #   It starts one per CPU as numpy is imported, and sets memory aside for each: importing numpy took ~390MB with 12 CPUs
@@ -1010,7 +1015,8 @@ class ImageMatcher:
                         dirs.clear()
                         continue
 
-                    dirs.sort()  # This actually works to ensure that os.walk goes in alphabetical order!
+                    # This actually works to ensure that os.walk goes in alphabetical order, and skips some folders!
+                    dirs[:] = sorted(d for d in dirs if not SKIPPED_FOLDERS.fullmatch(d))
 
                     if self._is_removed(root):
                         continue
