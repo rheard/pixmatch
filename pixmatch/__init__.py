@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import math
 import os
 import re
 import time
@@ -95,6 +96,16 @@ DRAFT_RADIUS = 4
 #   handing each one over as soon as it was found took ~2.8KB per file until it was hashed (~2.7GB for a million).
 #   The files waiting their turn are kept as just their paths instead, which took ~250 bytes per file
 TASKS_PER_PROCESS = 8
+
+# A zip is hashed in parts of this many files, so that several processes can work on a big one (see _process_image).
+#   Each part has to read the zip's whole list of files again (3-5us per file on it), so there are only this many parts
+#   at most, with more files in each if needed
+ZIP_PART_FILES = 20
+ZIP_MAX_PARTS = 64
+
+# How much of a zip is read at once. With several processes reading different parts of it, small reads would have a hard
+#   disk moving between those parts most of the time: 4500 images took 10.1s instead of 6.3s
+ZIP_READ_SIZE = 4 * 1024 * 1024
 
 # Folders in the scanned folders that are skipped: recycle bins (on Windows, Synology and QNAP NASes, macOS and Linux),
 #   whose files have been deleted already, and the folders where those NASes keep a thumbnail of every photo
@@ -229,11 +240,29 @@ def thread_error_handler(func):
 def _process_image(
         path: str | Path,
         supported_extensions: set | None = None,
+        zip_part: slice | None = None,
         *,
         exact_match: bool = False,
         draft: bool = False,
-) -> tuple[Path, tuple | dict[str, tuple]]:
-    """Get the hashes for a given path. Is multiprocessing compatible"""
+) -> tuple[Path, tuple] | tuple[Path, dict[str, tuple], slice, list[slice] | None]:
+    """
+    Get the hashes for a given path. Is multiprocessing compatible
+
+    A zip is hashed in parts, so that several processes can work on a big one. They don't share anything to do that:
+        each opens the zip itself, and the list of files in it says where its own part starts. The first part is hashed
+        by leaving out zip_part, which also works out what the other parts are.
+
+    Args:
+        path (str | Path): The file to hash.
+        supported_extensions (set): The extensions of the files in a zip to hash. Defaults to every supported one.
+        zip_part (slice): Which of the zip's files to hash. Defaults to the first part.
+        exact_match (bool): See calculate_hashes.
+        draft (bool): See calculate_hashes.
+
+    Returns:
+        tuple: The path and its hashes. For a zip, it's the path, a dict with the hashes of each image in the part,
+            the part, and a list of the other parts that have to be hashed (None if this isn't the first part).
+    """
     path = Path(path)
     if path.suffix.lower() != '.zip':
         return path, calculate_hashes(path, exact_match=exact_match, draft=draft)
@@ -242,8 +271,14 @@ def _process_image(
         supported_extensions = ImageMatcher.SUPPORTED_EXTS
 
     results = {}
-    with ZipFile(path) as zf:
-        for f in zf.filelist:
+    other_parts = None
+    with path.open('rb', buffering=ZIP_READ_SIZE) as zip_file, ZipFile(zip_file) as zf:
+        if zip_part is None:
+            count = len(zf.filelist)
+            size = max(ZIP_PART_FILES, math.ceil(count / ZIP_MAX_PARTS))
+            zip_part, *other_parts = (slice(i, i + size) for i in range(0, max(count, 1), size))
+
+        for f in zf.filelist[zip_part]:
             f_ext = Path(f.filename).suffix.lower()
             if f_ext not in supported_extensions:
                 continue
@@ -263,7 +298,7 @@ def _process_image(
                 # One image that can't be hashed (too large, encrypted, ...) shouldn't lose every other image in the zip
                 logger.warning("Could not process %s in %s due to %s: %s", f.filename, path, type(e).__name__, e)
 
-    return path, results
+    return path, results, zip_part, other_parts
 
 
 @dataclass
@@ -459,7 +494,7 @@ class ImageMatcher:
         # The folders that the scan in progress has walked, so that each one is only walked once however its paths
         #   overlap: a folder that was added twice, or along with a folder that it's in. See run
         self._walked = set()
-        self._processed_zips = {}  # Zips that have been successfully processed
+        self._zip_parts_left = {}  # Zips that have been read -> a list of their parts that are left to process
         self._hashes = defaultdict(ImageMatch)  # Hash -> Paths
         self._reverse_hashes = {}  # Path -> Hash
 
@@ -482,6 +517,8 @@ class ImageMatcher:
 
         # How many more files can be handed to the pool, see TASKS_PER_PROCESS. Each run makes its own for its processes
         self._free_slots = None
+        # The parts of zips that are waiting to be handed to the pool, as (path of the zip, part). See _process_image
+        self._zip_parts = deque()
 
     @property
     def left_to_process(self):
@@ -512,9 +549,9 @@ class ImageMatcher:
             for p in to_remove:
                 self.remove(p)
 
-            to_remove_zips = [p for p in self._processed_zips if _is_under(folder, p)]
+            to_remove_zips = [p for p in self._zip_parts_left if _is_under(folder, p)]
             for p in to_remove_zips:
-                self._processed_zips.pop(p)
+                self._zip_parts_left.pop(p)
 
             # If the folder is added back during this scan, it has to be walked again.
             #   The walk adds to the set meanwhile, so it's copied to be read through
@@ -801,15 +838,17 @@ class ImageMatcher:
 
     def _add_zip_result(self, result):
         """
-        Add the images that were hashed in a zip, by passing each one to _process_image_callback on its own.
+        Add the images that were hashed in a part of a zip, by passing each one to _process_image_callback on its own.
+            After the first part, the other parts are queued to be hashed too.
 
         That waits for any pause to end before each image, so the lock is only held for one image at a time.
-            Holding it for the whole zip would leave whatever paused waiting for the lock, while this waits for the
+            Holding it for the whole part would leave whatever paused waiting for the lock, while this waits for the
             pause to end.
-        The zip stays counted as a file left to process until all of its images are added and counted,
+        Each part stays counted as a file left to process until all of its images are added and counted,
             so the scan can't finish partway through it.
         """
-        path, hashes = result
+        path, hashes, zip_part, other_parts = result
+        path = str(path)
         with self._lock:
             if self.is_finished():
                 return
@@ -819,15 +858,21 @@ class ImageMatcher:
                 self.found_images -= 1
                 return
 
-        subpaths = []
+            if other_parts is not None:  # So this is the first part
+                self._zip_parts_left[path] = [zip_part, *other_parts]
+                self.found_images += len(other_parts)
+                self._zip_parts.extend((path, part) for part in other_parts)
+
         for sub_path, sub_hashes in hashes.items():
             with self._lock:
                 self.found_images += 1
-            subpaths.append(ZipPath(str(path), sub_path))
-            self._process_image_callback((subpaths[-1], sub_hashes))
+            self._process_image_callback((ZipPath(path, sub_path), sub_hashes))
 
         with self._lock:
-            self._processed_zips[str(path)] = subpaths
+            # A part that couldn't be hashed is never taken off, so the zip is tried again the next time it's found.
+            #   This one isn't on the list if the zip's folder was removed meanwhile (even if it was added back since)
+            if zip_part in self._zip_parts_left.get(path, []):
+                self._zip_parts_left[path].remove(zip_part)
             self.found_images -= 1
 
     def _add_result(self, result) -> bool:
@@ -935,6 +980,7 @@ class ImageMatcher:
         """
         Hand files the walk found to the pool to hash, while it has room for them (see TASKS_PER_PROCESS).
 
+        The other parts of zips that were started go first, so a zip is finished before more files are started.
         Files in a folder that was removed from processing since they were found are skipped (see remove_path).
 
         Args:
@@ -943,17 +989,17 @@ class ImageMatcher:
             wait (float): How long to wait for room, in seconds, if there isn't any. With no files waiting,
                 this just waits that long.
         """
-        if not unsent:
+        if not unsent and not self._zip_parts:
             time.sleep(wait)
             return
 
-        while unsent and not self.is_finished():
+        while (unsent or self._zip_parts) and not self.is_finished():
             # Only wait for room for the first file
             if not (self._free_slots.acquire(timeout=wait) if wait else self._free_slots.acquire(blocking=False)):
                 return
             wait = 0
 
-            path = unsent.popleft()
+            path, zip_part = self._zip_parts.popleft() if self._zip_parts else (unsent.popleft(), None)
             if self._is_removed(path):
                 self._free_slots.release()
                 with self._lock:  # The result thread changes this count too
@@ -965,6 +1011,7 @@ class ImageMatcher:
                 args=(path, ),
                 kwds={
                     'supported_extensions': self.extensions,
+                    'zip_part': zip_part,
                     'exact_match': self.exact_match,
                     'draft': self.radius >= DRAFT_RADIUS,
                 },
@@ -984,6 +1031,7 @@ class ImageMatcher:
         processes = self.processes or os.cpu_count() or 1
         self._free_slots = Semaphore(processes * TASKS_PER_PROCESS)
         unsent = deque()  # The files found that are waiting to be handed to the pool, see _send_files
+        self._zip_parts.clear()  # The last scan could have been finished with some left
         with _one_blas_thread():  # The pool starts its processes as it's made
             pool = Pool(processes,
                         initializer=_init_worker, initargs=(ImageFile.LOAD_TRUNCATED_IMAGES, ))
@@ -1033,7 +1081,7 @@ class ImageMatcher:
                             continue
 
                         if f.suffix.lower() == '.zip':
-                            if str(f.expanduser().resolve()) in self._processed_zips:
+                            if self._zip_parts_left.get(str(f.expanduser().resolve())) == []:
                                 continue
                         elif ZipPath(str(f), "") in self._reverse_hashes:
                             continue

@@ -969,7 +969,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if not target_path or target_path.path_obj.suffix.lower() != '.zip':
             return
 
-        self.mark_paths(self.processor._processed_zips[target_path.path], state)
+        # Paused before the generator is made, like in mark_folder
+        with self.processor.paused():
+            self.mark_paths((p for p in self.processor._reverse_hashes if p.path == target_path.path), state)
 
     def mark_ignore_zip(self, target_path: ZipPath | None = None):
         """Mark all files in a zip as ignore"""
